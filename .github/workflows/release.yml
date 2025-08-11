@@ -1,5 +1,8 @@
 name: release
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
   push:
@@ -67,5 +70,6 @@ jobs:
         with:
           files: ${{ env.ASSET_NAME }}
           generate_release_notes: true
+          token: ${{ secrets.GITHUB_TOKEN }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
