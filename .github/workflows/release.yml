@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest, macos-13]
         python-version: ['3.12']
     steps:
       - name: Checkout
@@ -37,20 +37,29 @@ jobs:
       - name: Prepare asset
         shell: bash
         run: |
-          set -e
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+          set -euo pipefail
+          OS="${{ matrix.os }}"
+          if [[ "$OS" == "windows-latest" ]]; then
             ASSET="AutoSuggestStock-windows-x64.exe"
             mv "dist/AutoSuggestStock.exe" "$ASSET"
-          elif [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
+          elif [[ "$OS" == "ubuntu-latest" ]]; then
             ASSET="AutoSuggestStock-linux-x64"
             mv "dist/AutoSuggestStock" "$ASSET"
             chmod +x "$ASSET"
-          else
-            ASSET="AutoSuggestStock-macos-arm64"
+          elif [[ "$OS" == macos* ]]; then
+            ARCH="$(uname -m)"
+            if [[ "$ARCH" == "arm64" ]]; then
+              ASSET="AutoSuggestStock-macos-arm64"
+            else
+              ASSET="AutoSuggestStock-macos-x86_64"
+            fi
             mv "dist/AutoSuggestStock" "$ASSET"
             chmod +x "$ASSET"
+          else
+            echo "Unknown OS matrix entry: $OS" >&2
+            exit 1
           fi
-          echo "ASSET_NAME=$ASSET" >> $GITHUB_ENV
+          echo "ASSET_NAME=$ASSET" >> "$GITHUB_ENV"
 
       - name: Upload release asset
         uses: softprops/action-gh-release@v1
