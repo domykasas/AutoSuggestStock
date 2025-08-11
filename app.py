@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import List, Dict, Any, Optional, Tuple
 
 import requests
+import random
+import re
 import csv
 import pandas as pd
 import numpy as np
@@ -110,9 +112,14 @@ def fetch_cmc_public_listings(limit: int = 300, convert: str = 'USD') -> List[Di
         'cryptoType': 'all',
         'tagType': 'all',
         'audited': 'false',
+        # Cache-busting params to avoid CDN-stale responses
+        '_ts': str(int(time.time())),
+        '_r': str(random.randint(0, 1_000_000)),
     }
     headers = {
-        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0 Safari/537.36'
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0 Safari/537.36',
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache',
     }
     log("Requesting listings from CoinMarketCap public endpoint...")
     resp = requests.get(CMC_PUBLIC_API_URL, headers=headers, params=params, timeout=20)
@@ -366,6 +373,11 @@ def build_gui():
 
     copy_btn = ttk.Button(controls_frame, text='Copy')
     save_btn = ttk.Button(controls_frame, text='Save')
+    # Tracker controls (initially hidden; shown after first Analyze)
+    tracker_interval_var = tk.StringVar(value='30')
+    tracker_interval_label = ttk.Label(controls_frame, text='Track every (s):')
+    tracker_interval_entry = ttk.Entry(controls_frame, textvariable=tracker_interval_var, width=6, justify='right')
+    track_btn = ttk.Button(controls_frame, text='Track')
     # Initially hidden; will be shown after first Analyze
     buttons_shown = False
 
@@ -379,7 +391,12 @@ def build_gui():
     headings = ['Rank','Name','Symbol','Score','Price','Market Cap','Vol 24h','% 24h','% 7d','Link']
     for cid, heading in zip(columns, headings):
         tree.heading(cid, text=heading)
-        tree.column(cid, width=100 if cid not in ('name','price','mcap','vol24h','link') else 140 if cid=='link' else 120, anchor='w')
+        tree.column(
+            cid,
+            width=100 if cid not in ('name','price','mcap','vol24h','link') else 140 if cid=='link' else 120,
+            anchor='w',
+            stretch=False
+        )
     tree.grid(row=2, column=0, sticky='nsew', pady=(10, 6))
     main_frame.rowconfigure(2, weight=1)
 
@@ -390,9 +407,29 @@ def build_gui():
     tip_text = filter_description(convert_var.get() or 'USD', apply_filter_var.get())
     tip_label = ttk.Label(main_frame, text=tip_text)
     tip_label.grid(row=4, column=0, sticky='w', pady=(6,0))
+    tracker_status_var = tk.StringVar(value='')
+    tracker_status_label = ttk.Label(main_frame, textvariable=tracker_status_var)
+    tracker_status_label.grid(row=5, column=0, sticky='w', pady=(4,0))
 
     latest_rows: list = []
     latest_scores: List[CoinScore] = []
+
+    # Tracking state
+    tracking_active = False
+    tracking_thread: Optional[threading.Thread] = None
+    tracking_stop_event = threading.Event()
+    tracking_start_ts: Optional[float] = None
+    tracking_baseline_price_by_id: Dict[int, float] = {}
+    tracking_price_history_by_id: Dict[int, List[Tuple[float, float]]] = {}
+    TRACK_INTERVAL_SEC_DEFAULT = 30
+    current_track_interval_sec = TRACK_INTERVAL_SEC_DEFAULT
+    # Snapshot of analysis settings at tracking start (avoid reading Tk variables from worker thread)
+    tracking_convert = 'USD'
+    tracking_limit = 300
+    tracking_apply_filter = True
+    tracking_api_key = ""
+    tracking_show_all = False
+    tracking_tick_count = 0
 
     # Load persisted config
     cfg = load_config()
@@ -408,12 +445,41 @@ def build_gui():
 
     # Handle show/hide of API key controls based on checkbox
     def refresh_api_key_controls():
+        # Show/hide API key input + save button
         if use_key_var.get():
             api_key_entry.grid(row=0, column=5, padx=(0,12))
             save_key_btn.grid(row=0, column=6, padx=(0,12))
         else:
             api_key_entry.grid_remove()
             save_key_btn.grid_remove()
+
+        # Show/hide tracker controls only when API key is enabled and after first Analyze
+        try:
+            if 'buttons_shown' in locals() or 'buttons_shown' in globals():
+                pass
+        except Exception:
+            pass
+        if 'buttons_shown' in locals() or 'buttons_shown' in globals():
+            try:
+                api_on = bool(use_key_var.get())
+                if api_on and buttons_shown:
+                    # Place tracker controls after Copy/Save
+                    tracker_interval_label.grid(row=0, column=13, padx=(12,4))
+                    tracker_interval_entry.grid(row=0, column=14, padx=(0,6))
+                    track_btn.grid(row=0, column=15, padx=(0,0))
+                else:
+                    # Hide tracker controls and stop tracking if running
+                    tracker_interval_label.grid_remove()
+                    tracker_interval_entry.grid_remove()
+                    track_btn.grid_remove()
+                    if tracking_active:
+                        try:
+                            tracking_stop_event.set()
+                            track_btn.configure(text='Track')
+                        except Exception:
+                            pass
+            except Exception:
+                pass
     refresh_api_key_controls()
     use_key_var.trace_add('write', lambda *_: refresh_api_key_controls())
 
@@ -433,9 +499,16 @@ def build_gui():
 
     def update_table(table_values: list) -> None:
         # Ensure UI refresh by clearing and inserting, then update_idletasks
+        try:
+            tree.configure(displaycolumns=columns)  # Keep column order/layout stable
+        except Exception:
+            pass
         for item in tree.get_children():
             tree.delete(item)
         for row in table_values:
+            # Ensure each row has all columns to avoid implicit column changes
+            if len(row) < len(columns):
+                row = list(row) + ["" for _ in range(len(columns) - len(row))]
             tree.insert('', 'end', values=row)
         tree.update_idletasks()
 
@@ -586,13 +659,15 @@ def build_gui():
                     tip_label.configure(text=filter_description(convert, apply_filter_var.get()))
                 except Exception:
                     pass
-                # Show Copy/Save buttons after first successful run
+                # Show Copy/Save/Track controls after first successful run
                 nonlocal buttons_shown
                 if not buttons_shown:
-                    # Space between Analyze and Copy; no space between Copy and Save
+                    # Order: Analyze | Copy | Save | (Tracker controls only if API ON)
                     copy_btn.grid(row=0, column=11, padx=(12,0))
-                    save_btn.grid(row=0, column=12, padx=(0,0))
+                    save_btn.grid(row=0, column=12, padx=(6,0))
                     buttons_shown = True
+                    # Defer tracker controls placement to API key refresh handler
+                    refresh_api_key_controls()
                 append_log_line('Results updated.')
             root.after(0, finalize_ui)
 
@@ -622,6 +697,398 @@ def build_gui():
             append_log_line(f'Failed to open link: {e}')
 
     tree.bind('<Double-1>', on_tree_double_click)
+
+    # ---------------
+    # Tracking logic
+    # ---------------
+
+    def update_tracker_status(text: str) -> None:
+        try:
+            tracker_status_var.set(text)
+            tracker_status_label.update_idletasks()
+        except Exception:
+            pass
+
+    def parse_interval_input(raw_text: str) -> int:
+        # Accept integers, and be forgiving (e.g., "10s") by extracting first number
+        text = (raw_text or '').strip()
+        if not text:
+            return TRACK_INTERVAL_SEC_DEFAULT
+        try:
+            value = int(float(text))
+        except Exception:
+            match = re.search(r"\d+(?:\.\d+)?", text)
+            if match:
+                try:
+                    value = int(float(match.group(0)))
+                except Exception:
+                    value = TRACK_INTERVAL_SEC_DEFAULT
+            else:
+                value = TRACK_INTERVAL_SEC_DEFAULT
+        return max(1, min(3600, value))
+
+    def compute_projection_pct(history: List[Tuple[float, float]], horizon_seconds: int = 300) -> Optional[float]:
+        # Use linear regression on log-price to estimate short-term growth rate
+        if len(history) < 3:
+            return None
+        try:
+            times = np.array([t for t, _ in history], dtype=float)
+            prices = np.array([p for _, p in history], dtype=float)
+            # Normalize time to start at 0 to improve conditioning
+            t0 = times[0]
+            times = times - t0
+            logp = np.log(np.clip(prices, 1e-12, None))
+            slope, intercept = np.polyfit(times, logp, 1)
+            future_logp = intercept + slope * (times[-1] + horizon_seconds)
+            proj_pct = np.exp(future_logp - logp[-1]) - 1.0
+            return float(proj_pct * 100.0)
+        except Exception:
+            return None
+
+    def fetch_cmc_public_quotes_multi(
+        ids: List[int],
+        symbol_to_id: Dict[str, int],
+        slug_to_id: Dict[str, int],
+        convert: str,
+    ) -> Dict[int, float]:
+        # Tries multiple public CMC data-api endpoints and query styles to retrieve fresh quotes
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0 Safari/537.36',
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Pragma': 'no-cache',
+            'Accept': 'application/json, text/plain, */*',
+            'Origin': 'https://coinmarketcap.com',
+            'Referer': 'https://coinmarketcap.com/',
+        }
+        def try_request(params: Dict[str, str]) -> Dict[int, float]:
+            candidate_urls = [
+                'https://api.coinmarketcap.com/data-api/v3/cryptocurrency/quotes/latest',
+                'https://api.coinmarketcap.com/data-api/v3/cryptocurrency/quote/latest',
+            ]
+            for url in candidate_urls:
+                try:
+                    param_payload = dict(params)
+                    param_payload['_ts'] = str(int(time.time()))
+                    param_payload['_r'] = str(random.randint(0, 1_000_000))
+                    resp = requests.get(url, headers=headers, params=param_payload, timeout=12)
+                    if resp.status_code != 200:
+                        continue
+                    payload = resp.json()
+                    data = payload.get('data')
+                    result: Dict[int, float] = {}
+                    if isinstance(data, dict):
+                        # data may be dict keyed by id strings or symbol strings
+                        for key, val in data.items():
+                            # Derive id from response
+                            cid = None
+                            if isinstance(val, dict) and 'id' in val:
+                                try:
+                                    cid = int(val.get('id'))
+                                except Exception:
+                                    cid = None
+                            if cid is None:
+                                # map by key via symbol or slug maps
+                                if key in symbol_to_id:
+                                    cid = symbol_to_id[key]
+                                elif key in slug_to_id:
+                                    cid = slug_to_id[key]
+                                else:
+                                    try:
+                                        cid = int(key)
+                                    except Exception:
+                                        cid = None
+                            if cid is None:
+                                continue
+                            q = (val.get('quote') or {}).get(convert.upper(), {}) if isinstance(val, dict) else {}
+                            price_val = q.get('price')
+                            if isinstance(price_val, (int, float)):
+                                result[cid] = float(price_val)
+                    elif isinstance(data, list):
+                        for val in data:
+                            if not isinstance(val, dict):
+                                continue
+                            try:
+                                cid = int(val.get('id'))
+                            except Exception:
+                                continue
+                            q = (val.get('quote') or {}).get(convert.upper(), {})
+                            price_val = q.get('price')
+                            if isinstance(price_val, (int, float)):
+                                result[cid] = float(price_val)
+                    if result:
+                        return result
+                except Exception:
+                    continue
+            return {}
+
+        # Attempt id-based query first
+        result = {}
+        if ids:
+            result = try_request({'id': ','.join(str(i) for i in ids), 'convert': convert})
+        if result:
+            return result
+        # Fall back to symbol-based query
+        if symbol_to_id:
+            result = try_request({'symbol': ','.join(symbol_to_id.keys()), 'convert': convert})
+        if result:
+            return result
+        # Fall back to slug-based query
+        if slug_to_id:
+            result = try_request({'slug': ','.join(slug_to_id.keys()), 'convert': convert})
+        return result
+
+    def tracking_loop():
+        nonlocal tracking_active
+        nonlocal tracking_start_ts
+        nonlocal latest_scores
+        nonlocal latest_rows
+        nonlocal current_track_interval_sec
+        nonlocal tracking_tick_count
+        # Schedule UI updates on main thread
+        try:
+            root.after(0, lambda: update_tracker_status(f"Tracking active (every {current_track_interval_sec}s)..."))
+            root.after(0, lambda: append_log_line('Tracker started.'))
+        except Exception:
+            pass
+        while not tracking_stop_event.is_set():
+            loop_started = time.time()
+            try:
+                # Re-run analysis to refresh table and values
+                scores = run_analysis(
+                    limit=int(tracking_limit),
+                    convert=tracking_convert,
+                    progress_cb=None,
+                    api_key=tracking_api_key,
+                    apply_filter=tracking_apply_filter
+                )
+            except Exception as e:
+                root.after(0, lambda: append_log_line(f'Tracker fetch failed: {e}'))
+                time.sleep(current_track_interval_sec)
+                continue
+
+            # Initialize tracking start timestamp on first successful cycle
+            if tracking_start_ts is None:
+                tracking_start_ts = loop_started
+
+            # Determine which coins are currently displayed (respect Show all toggle at start)
+            display_rows = scores if tracking_show_all else scores[:10]
+
+            # Try to get fresher prices: prefer CMC PRO quotes if key is present; otherwise try CMC public quotes endpoints (ids/symbols/slugs)
+            fresh_price_by_id: Dict[int, float] = {}
+            ids_list = [int(c.id) for c in display_rows if isinstance(c.id, (int,))]
+            if tracking_api_key and ids_list:
+                try:
+                    headers = {'X-CMC_PRO_API_KEY': tracking_api_key}
+                    params = {
+                        'id': ','.join(str(i) for i in ids_list),
+                        'convert': tracking_convert,
+                    }
+                    resp = requests.get(
+                        'https://pro-api.coinmarketcap.com/v2/cryptocurrency/quotes/latest',
+                        headers=headers,
+                        params=params,
+                        timeout=12,
+                    )
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        data = payload.get('data') or {}
+                        for key, val in data.items():
+                            try:
+                                cid = int(val.get('id') or int(key))
+                            except Exception:
+                                continue
+                            q = (val.get('quote') or {}).get(tracking_convert.upper(), {})
+                            price_val = q.get('price')
+                            if isinstance(price_val, (int, float)):
+                                fresh_price_by_id[cid] = float(price_val)
+                    else:
+                        root.after(0, lambda: append_log_line(f'PRO quotes/latest failed: {resp.status_code}'))
+                except Exception as e:
+                    root.after(0, lambda: append_log_line(f'PRO quotes/latest error: {e}'))
+            if not fresh_price_by_id:
+                sym_to_id = {str(c.symbol).upper(): int(c.id) for c in display_rows if c.symbol}
+                slug_to_id = {str(c.slug).lower(): int(c.id) for c in display_rows if c.slug}
+                fresh_price_by_id = fetch_cmc_public_quotes_multi(ids_list, sym_to_id, slug_to_id, tracking_convert)
+
+            # Update baselines and histories
+            now_ts = loop_started
+            for c in display_rows:
+                try:
+                    cid = int(c.id)
+                except Exception:
+                    continue
+                # Prefer fresher quote if available; otherwise use analysis snapshot
+                price_now = float(fresh_price_by_id.get(cid, c.price))
+                # Reflect in-table price for visibility
+                try:
+                    c.price = price_now
+                except Exception:
+                    pass
+                if cid not in tracking_baseline_price_by_id:
+                    tracking_baseline_price_by_id[cid] = price_now
+                tracking_price_history_by_id.setdefault(cid, []).append((now_ts, price_now))
+                # Keep only last 200 points to bound memory
+                if len(tracking_price_history_by_id[cid]) > 200:
+                    tracking_price_history_by_id[cid] = tracking_price_history_by_id[cid][-200:]
+
+            # Compute stats for displayed set
+            changes = []  # percent since start
+            last_changes = []  # percent since previous sample
+            delta_prices = []  # price delta since start (in quote currency units)
+            best = None  # (pct, name, symbol)
+            worst = None
+            projections = []
+            for c in display_rows:
+                cid = int(c.id)
+                base = tracking_baseline_price_by_id.get(cid)
+                if base and base > 0:
+                    pct = (float(c.price) / base - 1.0) * 100.0
+                    changes.append(pct)
+                    delta_prices.append(float(c.price) - base)
+                    if best is None or pct > best[0]:
+                        best = (pct, c.name, c.symbol)
+                    if worst is None or pct < worst[0]:
+                        worst = (pct, c.name, c.symbol)
+                hist = tracking_price_history_by_id.get(cid, [])
+                proj = compute_projection_pct(hist)
+                if proj is not None:
+                    projections.append(proj)
+                if hist and len(hist) >= 2:
+                    prev_price = float(hist[-2][1])
+                    if prev_price > 0:
+                        last_changes.append((float(c.price) / prev_price - 1.0) * 100.0)
+
+            avg_change = (sum(changes) / len(changes)) if changes else 0.0
+            avg_proj = (sum(projections) / len(projections)) if projections else None
+            avg_last_change = (sum(last_changes) / len(last_changes)) if last_changes else 0.0
+            avg_delta_price = (sum(delta_prices) / len(delta_prices)) if delta_prices else 0.0
+
+            # Build and update table values similar to Analyze
+            convert_code = tracking_convert
+            rows = display_rows
+            table_values = build_table_values(rows, convert_code)
+            latest_scores = scores
+            latest_rows = table_values
+
+            tracking_tick_count += 1
+            tick_ts = time.strftime('%H:%M:%S')
+
+            def finalize_cycle():
+                # Stabilize columns each tick before updating rows
+                try:
+                    tree.configure(displaycolumns=columns)
+                except Exception:
+                    pass
+                update_table(table_values)
+                status = (
+                    f"Tracking {len(rows)} coin(s). Tick #{tracking_tick_count} @ {tick_ts}. "
+                    f"Avg Δ since start: {avg_change:+.6f}% "
+                    f"(Δpx avg: {format_currency(avg_delta_price, tracking_convert)})"
+                )
+                if best:
+                    status += f" | Best: {best[1]} ({best[2]}) {best[0]:+.6f}%"
+                if worst:
+                    status += f" | Worst: {worst[1]} ({worst[2]}) {worst[0]:+.6f}%"
+                status += f" | Δ last avg: {avg_last_change:+.8f}%"
+                if avg_proj is not None:
+                    status += f" | Next 5m proj (avg): {avg_proj:+.6f}%"
+                update_tracker_status(status)
+                # Force paint; also nudge the event loop to process pending draws
+                try:
+                    root.update_idletasks()
+                    root.after_idle(lambda: None)
+                except Exception:
+                    pass
+            try:
+                root.after(0, finalize_cycle)
+            except Exception:
+                # As a fallback, call directly (still on worker thread; may be ignored by Tk)
+                finalize_cycle()
+
+            # Sleep remaining interval time
+            elapsed = time.time() - loop_started
+            sleep_seconds = max(1.0, current_track_interval_sec - elapsed)
+            # Break sleep into small chunks to be responsive to stop and apply interval changes quickly
+            slept = 0.0
+            while slept < sleep_seconds and not tracking_stop_event.is_set():
+                # Check if user changed the interval mid-sleep; if so, apply immediately next cycle
+                new_interval = parse_interval_input(tracker_interval_var.get())
+                if new_interval != current_track_interval_sec:
+                    current_track_interval_sec = new_interval
+                    break
+                step = min(0.2, sleep_seconds - slept)
+                time.sleep(step)
+                slept += step
+
+        # Cleanup on stop
+        root.after(0, lambda: update_tracker_status('Tracking stopped.'))
+        tracking_active = False
+        tracking_tick_count = 0
+
+    def on_track_clicked():
+        nonlocal tracking_active
+        nonlocal tracking_thread
+        nonlocal current_track_interval_sec
+        nonlocal tracking_convert
+        nonlocal tracking_limit
+        nonlocal tracking_apply_filter
+        nonlocal tracking_api_key
+        nonlocal tracking_show_all
+        if not tracking_active:
+            # Start tracking
+            tracking_stop_event.clear()
+            # Reset baseline/histories for a fresh session
+            tracking_baseline_price_by_id.clear()
+            tracking_price_history_by_id.clear()
+            nonlocal tracking_start_ts
+            tracking_start_ts = None
+            # Snapshot UI settings safely on main thread
+            interval_val = parse_interval_input(tracker_interval_var.get())
+            current_track_interval_sec = interval_val
+            try:
+                tracking_limit = int(limit_var.get().strip() or '300')
+            except Exception:
+                tracking_limit = 300
+            tracking_convert = convert_var.get() or 'USD'
+            tracking_apply_filter = bool(apply_filter_var.get())
+            # Prepare API key according to toggle
+            if bool(use_key_var.get()) and (api_key_var.get() or '').strip():
+                tracking_api_key = (api_key_var.get() or '').strip()
+            else:
+                tracking_api_key = ""
+            tracking_show_all = bool(show_all_var.get())
+            # Establish baseline immediately from current displayed results so first tick has a delta
+            try:
+                baseline_now = time.time()
+                baseline_rows = latest_scores if tracking_show_all else latest_scores[:10]
+                for c in baseline_rows:
+                    try:
+                        cid = int(c.id)
+                        price0 = float(c.price)
+                    except Exception:
+                        continue
+                    tracking_baseline_price_by_id[cid] = price0
+                    tracking_price_history_by_id[cid] = [(baseline_now, price0)]
+                tracking_start_ts = baseline_now
+            except Exception:
+                pass
+            try:
+                track_btn.configure(text='Stop')
+            except Exception:
+                pass
+            tracking_active = True
+            tracking_thread = threading.Thread(target=tracking_loop, daemon=True)
+            tracking_thread.start()
+        else:
+            # Stop tracking
+            tracking_stop_event.set()
+            try:
+                track_btn.configure(text='Track')
+            except Exception:
+                pass
+            append_log_line('Stopping tracker...')
+
+    track_btn.configure(command=on_track_clicked)
 
     root.minsize(900, 500)
     root.mainloop()
